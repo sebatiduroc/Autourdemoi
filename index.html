@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Communes les plus proches</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, Roboto, Helvetica, Arial, sans-serif;
+    margin: 0;
+    padding: 16px;
+    background: #f4f6f8;
+    color: #222;
+  }
+  h1 {
+    font-size: 1.3em;
+    text-align: center;
+    margin-bottom: 4px;
+  }
+  .sub {
+    text-align: center;
+    color: #666;
+    font-size: 0.85em;
+    margin-bottom: 16px;
+  }
+  #status {
+    text-align: center;
+    padding: 12px;
+    color: #555;
+    font-size: 0.95em;
+  }
+  button {
+    display: block;
+    width: 100%;
+    padding: 14px;
+    font-size: 1.05em;
+    background: #2e7d32;
+    color: white;
+    border: none;
+    border-radius: 8px;
+    margin-bottom: 16px;
+  }
+  button:disabled {
+    background: #9e9e9e;
+  }
+  .card {
+    background: white;
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 10px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .rank {
+    font-weight: bold;
+    font-size: 1.2em;
+    color: #2e7d32;
+    width: 28px;
+  }
+  .name {
+    flex: 1;
+    margin-left: 8px;
+  }
+  .name b { font-size: 1.05em; }
+  .pop {
+    color: #777;
+    font-size: 0.85em;
+  }
+  .dist {
+    text-align: right;
+    font-weight: bold;
+    color: #1565c0;
+    margin-left: 8px;
+    white-space: nowrap;
+  }
+  .progress {
+    font-size: 0.8em;
+    color: #999;
+    text-align: center;
+    margin-top: 8px;
+  }
+</style>
+</head>
+<body>
+
+<h1>📍 Communes les plus proches</h1>
+<div class="sub">Distance par la route, triées de la plus proche à la plus lointaine</div>
+
+<button id="locateBtn" onclick="start()">Localiser et chercher</button>
+<div id="status"></div>
+<div id="results"></div>
+
+<script>
+const OVERPASS_URL = "https://overpass-api.de/api/interpreter";
+const OSRM_URL = "https://router.project-osrm.org";
+const SEARCH_RADIUS_M = 15000; // rayon de recherche initial autour de l'utilisateur
+const MAX_CANDIDATES = 25;     // nombre de communes candidates envoyées à OSRM
+const RESULT_COUNT = 10;
+
+const statusEl = document.getElementById('status');
+const resultsEl = document.getElementById('results');
+const btn = document.getElementById('locateBtn');
+
+function setStatus(msg) {
+  statusEl.textContent = msg;
+}
+
+function start() {
+  resultsEl.innerHTML = '';
+  btn.disabled = true;
+  setStatus("📡 Récupération de la position GPS...");
+
+  if (!navigator.geolocation) {
+    setStatus("La géolocalisation n'est pas supportée par ce navigateur.");
+    btn.disabled = false;
+    return;
+  }
+
+  navigator.geolocation.getCurrentPosition(onPosition, onPositionError, {
+    enableHighAccuracy: true,
+    timeout: 15000,
+    maximumAge: 0
+  });
+}
+
+function onPositionError(err) {
+  setStatus("Erreur de géolocalisation : " + err.message);
+  btn.disabled = false;
+}
+
+async function onPosition(pos) {
+  const lat = pos.coords.latitude;
+  const lon = pos.coords.longitude;
+
+  try {
+    setStatus("🔎 Recherche des communes alentour...");
+    let radius = SEARCH_RADIUS_M;
+    let communes = [];
+
+    // On élargit le rayon si pas assez de communes trouvées
+    for (let attempt = 0; attempt < 4; attempt++) {
+      communes = await fetchCommunes(lat, lon, radius);
+      if (communes.length >= MAX_CANDIDATES || radius > 100000) break;
+      radius *= 2;
+    }
+
+    if (communes.length === 0) {
+      setStatus("Aucune commune trouvée à proximité.");
+      btn.disabled = false;
+      return;
+    }
+
+    // Tri rapide par distance à vol d'oiseau, on garde les plus proches candidates
+    communes.sort((a, b) => haversine(lat, lon, a.lat, a.lon) - haversine(lat, lon, b.lat, b.lon));
+    communes = communes.slice(0, MAX_CANDIDATES);
+
+    setStatus("🚗 Calcul des distances par la route (" + communes.length + " communes)...");
+
+    const distances = await fetchRouteDistances(lat, lon, communes);
+
+    // Associer les distances et filtrer celles non calculées
+    let withDist = communes.map((c, i) => ({...c, distance: distances[i]}))
+                            .filter(c => c.distance !== null && c.distance !== undefined);
+
+    withDist.sort((a, b) => a.distance - b.distance);
+    withDist = withDist.slice(0, RESULT_COUNT);
+
+    displayResults(withDist);
+    setStatus("✅ Position : " + lat.toFixed(4) + ", " + lon.toFixed(4));
+  } catch (e) {
+    console.error(e);
+    setStatus("Erreur : " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// Distance à vol d'oiseau (en mètres) - formule de Haversine
+function haversine(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const toRad = x => x * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat/2)**2 +
+            Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+            Math.sin(dLon/2)**2;
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return R * c;
+}
+
+// Récupère les communes via Overpass (places avec une population renseignée)
+async function fetchCommunes(lat, lon, radiusM) {
+  const query = `
+    [out:json][timeout:25];
+    (
+      node["place"~"^(city|town|village|hamlet)$"]["population"](around:${radiusM},${lat},${lon});
+      relation["boundary"="administrative"]["admin_level"="8"]["population"](around:${radiusM},${lat},${lon});
+    );
+    out center tags;
+  `;
+
+  const res = await fetch(OVERPASS_URL, {
+    method: "POST",
+    body: "data=" + encodeURIComponent(query)
+  });
+
+  if (!res.ok) throw new Error("Overpass indisponible (" + res.status + ")");
+
+  const data = await res.json();
+
+  const seen = new Set();
+  const communes = [];
+
+  for (const el of data.elements) {
+    const tags = el.tags || {};
+    const name = tags.name;
+    if (!name) continue;
+
+    let elLat, elLon;
+    if (el.type === "node") {
+      elLat = el.lat; elLon = el.lon;
+    } else if (el.center) {
+      elLat = el.center.lat; elLon = el.center.lon;
+    } else {
+      continue;
+    }
+
+    const pop = parseInt(String(tags.population).replace(/[^0-9]/g, ''), 10);
+    if (!pop) continue;
+
+    const key = name + "_" + elLat.toFixed(3) + "_" + elLon.toFixed(3);
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    communes.push({ name, lat: elLat, lon: elLon, population: pop });
+  }
+
+  return communes;
+}
+
+// Calcule les distances routières via OSRM (table service : 1 source -> N destinations)
+async function fetchRouteDistances(lat, lon, communes) {
+  // OSRM attend lon,lat
+  const coords = [`${lon},${lat}`].concat(
+    communes.map(c => `${c.lon},${c.lat}`)
+  ).join(';');
+
+  const destinations = communes.map((c, i) => i + 1).join(';');
+
+  const url = `${OSRM_URL}/table/v1/driving/${coords}?sources=0&destinations=${destinations}&annotations=distance`;
+
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("Service de routage indisponible (" + res.status + ")");
+
+  const data = await res.json();
+  if (data.code !== "Ok") throw new Error("Erreur de routage : " + data.code);
+
+  // data.distances est une matrice [1][N] (en mètres)
+  return data.distances[0];
+}
+
+function formatDistance(meters) {
+  if (meters < 1000) return Math.round(meters) + " m";
+  return (meters / 1000).toFixed(1) + " km";
+}
+
+function formatPopulation(n) {
+  return n.toLocaleString('fr-FR');
+}
+
+function displayResults(list) {
+  resultsEl.innerHTML = '';
+  list.forEach((c, i) => {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = `
+      <div class="rank">${i + 1}</div>
+      <div class="name">
+        <b>${c.name}</b><br>
+        <span class="pop">${formatPopulation(c.population)} habitants</span>
+      </div>
+      <div class="dist">${formatDistance(c.distance)}</div>
+    `;
+    resultsEl.appendChild(card);
+  });
+}
+</script>
+
+</body>
+</html>
