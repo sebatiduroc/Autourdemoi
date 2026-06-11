@@ -231,9 +231,8 @@ async function fetchCommunes(lat, lon, radiusM) {
     const pop = parseInt(String(tags.population).replace(/[^0-9]/g, ''), 10);
     if (!pop) continue;
 
-    const key = name + "_" + elLat.toFixed(3) + "_" + elLon.toFixed(3);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (seen.has(name)) continue;
+    seen.add(name);
 
     communes.push({ name, lat: elLat, lon: elLon, population: pop });
   }
